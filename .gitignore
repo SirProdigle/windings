@@ -1,0 +1,8 @@
+__pycache__/
+*.egg-info/
+*.pt
+work/
+runs/
+stores/
+.pytest_cache/
+.ruff_cache/

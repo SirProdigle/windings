@@ -1,0 +1,27 @@
+diff --git a/spiral-fitting/satisfaction_metrics.py b/spiral-fitting/satisfaction_metrics.py
+index c10327613..5fa0b4a83 100644
+--- a/spiral-fitting/satisfaction_metrics.py
++++ b/spiral-fitting/satisfaction_metrics.py
+@@ -161,16 +161,18 @@ def evaluate_patch_satisfaction_packed(
+     training state), the evaluation reruns with them on the host and only
+     the model batches on the device."""
+     device = dr_per_winding.device
++    on_host = os.environ.get('FIT_SPIRAL_EVAL_QUADS_ON_HOST') == '1'  # skip the device attempt: the host path at once
+     try:
+-        return _evaluate_patch_satisfaction_packed(
+-            slice_to_spiral_transform, dr_per_winding, *args,
+-            quad_device=device, **kwargs)
++        if not on_host:
++            return _evaluate_patch_satisfaction_packed(
++                slice_to_spiral_transform, dr_per_winding, *args,
++                quad_device=device, **kwargs)
+     except torch.OutOfMemoryError:
+         if device.type == 'cpu':
+             raise
+     if device.type == 'cuda':
+         torch.cuda.empty_cache()
+-    print('patch satisfaction: out of device memory, keeping quad tensors on the host')
++    print('patch satisfaction: ' + ('' if on_host else 'out of device memory, ') + 'keeping quad tensors on the host')
+     return _evaluate_patch_satisfaction_packed(
+         slice_to_spiral_transform, dr_per_winding, *args,
+         quad_device=torch.device('cpu'), **kwargs)

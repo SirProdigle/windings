@@ -1,0 +1,24 @@
+diff --git a/spiral-fitting/fit_spiral.py b/spiral-fitting/fit_spiral.py
+index f304c6c04..5b6080ebb 100644
+--- a/spiral-fitting/fit_spiral.py
++++ b/spiral-fitting/fit_spiral.py
+@@ -1612,14 +1621,15 @@ class FitContext:
+         # cKDTree, so it is built directly on the CPU.
+         trusted_geometry_tree = None
+         if using_tracks:
+-            verified_patches_and_pcls_np = np.ascontiguousarray(
+-                self._trusted_geometry_cloud(verified_patches_list, unattached_pcl_strips).numpy(),
+-                dtype=np.float32)
++            # In float64, as cKDTree keeps its points, and handed over uncopied: the float32 cloud is gone before the
++            # tree is built (2.7 GB less at this peak for PHerc0332's 226M points; the tree's data are the same).
++            verified_patches_and_pcls_np = self._trusted_geometry_cloud(
++                verified_patches_list, unattached_pcl_strips).numpy().astype(np.float64)
+             if verified_patches_and_pcls_np.shape[0] > 0:
+                 progress.begin(
+                     'loading', 'Building trusted-geometry index',
+                     detail=f'{len(verified_patches_and_pcls_np):,} points')
+-                trusted_geometry_tree = cKDTree(verified_patches_and_pcls_np)
++                trusted_geometry_tree = cKDTree(verified_patches_and_pcls_np, copy_data=False)
+         return {
+             'verified_patches_list': verified_patches_list,
+             'patch_sampling_probabilities': patch_sampling_probabilities,

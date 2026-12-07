@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "windings"
+version = "1.0.0"
+description = "Automatic winding constraints for the Vesuvius Challenge spiral fitter"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = ["numpy", "scipy", "torch", "zarr>=3"]
+
+[tool.setuptools.packages.find]
+include = ["windings*"]
+
+[tool.setuptools.package-data]
+windings = ["vendor/LICENSE.*", "vendor/README.md"]

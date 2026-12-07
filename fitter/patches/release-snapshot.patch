@@ -1,0 +1,12 @@
+diff --git a/spiral-fitting/fit_spiral.py b/spiral-fitting/fit_spiral.py
+index f304c6c04..c8bfc4b83 100644
+--- a/spiral-fitting/fit_spiral.py
++++ b/spiral-fitting/fit_spiral.py
+@@ -1452,6 +1452,7 @@ class FitContext:
+         print(f' loaded {len(verified_patches)} patches from the object store')
+         self._derive_object_store_point_inputs(
+             verified_patches, self.object_store_inputs)
++        self.object_store_inputs.snapshot = None  # read only by the report above; frees several GB for the run
+         unattached_pcl_strips = self.unattached_pcl_strips
+ 
+         # ==========================================================================

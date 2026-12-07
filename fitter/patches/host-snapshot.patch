@@ -1,0 +1,191 @@
+--- a/spiral-fitting/fit_spiral.py
++++ b/spiral-fitting/fit_spiral.py
+@@ -1356,6 +1356,14 @@
+             raise RuntimeError(message) from exc
+ 
+     def load_host_inputs(self):
++        """load_host_inputs_uncached, or its result from a host snapshot when
++        FIT_SPIRAL_HOST_SNAPSHOT names a directory (host_snapshot.py)."""
++        if os.environ.get('FIT_SPIRAL_HOST_SNAPSHOT'):
++            import host_snapshot
++            return host_snapshot.cached(self, self.load_host_inputs_uncached)
++        return self.load_host_inputs_uncached()
++
++    def load_host_inputs_uncached(self):
+         """Load and prepare every host-side input for a fit.
+ 
+         Seeds the host RNG streams, then reads patches, point collections,
+diff --git a/spiral-fitting/host_snapshot.py b/spiral-fitting/host_snapshot.py
+new file mode 100644
+index 000000000..f1aa0f5cb
+--- /dev/null
++++ b/spiral-fitting/host_snapshot.py
+@@ -0,0 +1,168 @@
++"""A fit's host inputs, saved once after loading and memory-mapped back (FIT_SPIRAL_HOST_SNAPSHOT=DIR).
++
++Loading a large store takes most of an hour of single-threaded reads; a resumed, repeated or killed fit with the same inputs
++need not pay it again. write() pickles the attributes load_host_inputs set, with every array and tensor of 4 KiB or more
++written once (shared storages once) into one file of arrays, plus the RNG states. read() maps that file copy-on-write:
++pages are read when first touched, writes stay private, and untouched or clean pages cost no swap, so the kernel can drop
++them under memory pressure and read them again later.
++
++A snapshot is found by its key: the fit's configuration, the store's head position and the inputs' pins, and this fitter's
++code. Anything else about it is trusted: a snapshot stands for exactly what load_host_inputs produced.
++"""
++import glob
++import hashlib
++import io
++import json
++import mmap
++import os
++import pickle
++import shutil
++import time
++
++import numpy as np
++import torch
++
++LARGE = 1 << 12   # smaller arrays stay inline in the pickle
++ALIGN = 64
++KEEP = 2          # snapshots kept under one directory, newest first
++
++
++def key(config, store_position, pins, code_files):
++    """Hex digest of what a fit's host inputs are a function of."""
++    h = hashlib.sha256()
++    h.update(json.dumps(config, sort_keys=True, default=str).encode())
++    h.update(json.dumps([store_position, pins], sort_keys=True, default=str).encode())
++    for path in sorted(code_files):
++        with open(path, 'rb') as f:
++            h.update(f.read())
++    return h.hexdigest()[:24]
++
++
++def _patch_atlas(cls, state):
++    atlas = cls.__new__(cls)
++    atlas.__dict__.update(state)
++    atlas.rebuild_sampling_atlas()
++    return atlas
++
++
++class _Writer(pickle.Pickler):
++    def __init__(self, stream, blob):
++        super().__init__(stream, protocol=5)
++        self.blob, self.at = blob, {}
++
++    def _put(self, ident, raw):
++        if ident not in self.at:
++            pos = self.blob.seek(0, io.SEEK_END)
++            pad = -pos % ALIGN
++            self.blob.write(b'\0' * pad)
++            self.at[ident] = pos + pad
++            self.blob.write(raw)
++        return self.at[ident]
++
++    def persistent_id(self, obj):
++        if isinstance(obj, torch.Tensor) and not obj.is_sparse and obj.device.type in ('cpu', 'cuda'):
++            storage = obj.untyped_storage()
++            if storage.nbytes() < LARGE or obj.requires_grad:
++                return None
++            host = storage if obj.device.type == 'cpu' else storage.cpu()
++            raw = torch.empty(0, dtype=torch.uint8).set_(host).numpy()
++            offset = self._put(('t', obj.device.type, storage.data_ptr()), memoryview(raw))
++            return ('t', offset, storage.nbytes(), str(obj.dtype).removeprefix('torch.'), tuple(obj.shape),
++                    obj.stride(), obj.storage_offset(), str(obj.device))
++        if isinstance(obj, np.ndarray) and obj.nbytes >= LARGE and obj.dtype != object and obj.flags.c_contiguous:
++            offset = self._put(('n', obj.__array_interface__['data'][0], obj.nbytes), memoryview(obj).cast('B'))
++            return ('n', offset, obj.dtype.str, obj.shape)
++        return None
++
++    def reducer_override(self, obj):
++        # A PatchAtlas holds a native sampling index (unpicklable); it is a function of the patches' masks, so it is
++        # left out and rebuilt on read, with the satisfaction atlases, a lazy cache.
++        if type(obj).__name__ == 'PatchAtlas' and hasattr(obj, 'rebuild_sampling_atlas'):
++            state = {k: v for k, v in vars(obj).items() if k != 'sampling_atlas'} | {'_satisfaction_atlases': {}}
++            return _patch_atlas, (type(obj), state)
++        return NotImplemented
++
++
++class _Reader(pickle.Unpickler):
++    def __init__(self, stream, mapped):
++        super().__init__(stream)
++        self.mapped = mapped
++
++    def persistent_load(self, pid):
++        if pid[0] == 'n':
++            _, offset, dtype, shape = pid
++            dtype = np.dtype(dtype)
++            count = int(np.prod(shape, dtype=np.int64))
++            return np.frombuffer(self.mapped, dtype=dtype, count=count, offset=offset).reshape(shape)
++        _, offset, nbytes, dtype, shape, stride, storage_offset, device = pid
++        dtype = getattr(torch, dtype)
++        flat = torch.frombuffer(self.mapped, dtype=dtype, count=nbytes // dtype.itemsize, offset=offset)
++        tensor = flat.as_strided(shape, stride, storage_offset)
++        return tensor.to(device) if device != 'cpu' else tensor
++
++
++def write(directory, attributes):
++    """Write {name: value} and the RNG states under directory (atomically: a finished snapshot or none)."""
++    temporary = f'{directory}.tmp-{os.getpid()}'
++    os.makedirs(temporary)
++    started = time.time()
++    state = dict(attributes=attributes, numpy_rng=np.random.get_state(), torch_rng=torch.random.get_rng_state())
++    try:
++        with open(f'{temporary}/arrays.bin', 'wb') as blob, open(f'{temporary}/objects.pkl', 'wb') as stream:
++            _Writer(stream, blob).dump(state)
++            arrays, objects = blob.tell(), stream.tell()
++    except BaseException:
++        shutil.rmtree(temporary, ignore_errors=True)
++        raise
++    if os.path.exists(directory):
++        shutil.rmtree(directory)
++    os.replace(temporary, directory)
++    print(f'host snapshot: wrote {arrays / (1 << 30):.2f} GiB of arrays and {objects / (1 << 30):.2f} GiB of objects to '
++          f'{directory} in {time.time() - started:.0f} s')
++
++
++def read(directory):
++    """{name: value} from a snapshot, its arrays mapped copy-on-write; restores the RNG states."""
++    with open(f'{directory}/arrays.bin', 'rb') as blob:
++        mapped = mmap.mmap(blob.fileno(), 0, access=mmap.ACCESS_COPY) if os.fstat(blob.fileno()).st_size else b''
++    with open(f'{directory}/objects.pkl', 'rb') as stream:
++        state = _Reader(stream, mapped).load()
++    np.random.set_state(state['numpy_rng'])
++    torch.random.set_rng_state(state['torch_rng'])
++    return state['attributes']
++
++
++def _position(fit, after=False):
++    """The store position the inputs are (after=False: will be) read at, as JSON-ready provenance."""
++    from object_store_inputs import InputPosition, open_store
++    if after:
++        return InputPosition.from_provenance(fit.object_store_inputs.manifest.get('position')).provenance()
++    pins = fit._resume_input_pins()
++    if pins is not None:
++        return pins.position.provenance()
++    with open_store(fit.config, read_only=True, cache_directory=fit.cache_path) as store:
++        return InputPosition.of_status(store.status()).provenance()
++
++
++def cached(fit, load):
++    """Run load() (fit.load_host_inputs_uncached) unless a snapshot of its result exists under $FIT_SPIRAL_HOST_SNAPSHOT;
++    after a load, write one and continue from it, so the fit's arrays are file-backed from then on."""
++    root = os.environ['FIT_SPIRAL_HOST_SNAPSHOT']
++    code = glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), '*.py'))
++    directory = os.path.join(root, key(fit.config, _position(fit), [], code))
++    if not os.path.exists(f'{directory}/objects.pkl'):
++        before = dict(vars(fit))
++        load()
++        made = {k: v for k, v in vars(fit).items() if k not in before or before[k] is not v}
++        directory = os.path.join(root, key(fit.config, _position(fit, after=True), [], code))
++        try:
++            write(directory, made)
++        except Exception as error:  # noqa: BLE001 - the fit goes on from memory
++            print(f'host snapshot: not written ({type(error).__name__}: {error})')
++            return
++        for old in sorted(glob.glob(f'{root}/*/objects.pkl'), key=os.path.getmtime, reverse=True)[KEEP:]:
++            shutil.rmtree(os.path.dirname(old), ignore_errors=True)
++    started = time.time()
++    for name, value in read(directory).items():
++        setattr(fit, name, value)
++    print(f'host snapshot: inputs mapped from {directory} in {time.time() - started:.0f} s')

@@ -1,0 +1,200 @@
+diff --git a/spiral-fitting/object_store_inputs.py b/spiral-fitting/object_store_inputs.py
+index dea01bbad..269f516b5 100644
+--- a/spiral-fitting/object_store_inputs.py
++++ b/spiral-fitting/object_store_inputs.py
+@@ -441,6 +441,7 @@ class InputSnapshot:
+ 
+     def manifest(self):
+         """Complete input/frame provenance, in stable order."""
++        detached = _Detached()   # entry by entry, so the undetached entries never pile up
+         return {
+             'store': {'location': self.store_location, 'uuid': self.store_uuid,
+                       'generation': self.store_generation},
+@@ -453,9 +454,9 @@ class InputSnapshot:
+                 kind: {'selector': self.request.selector(kind).provenance(),
+                        'count': len(self.objects_of(kind))}
+                 for kind in KINDS},
+-            'objects': [obj.provenance() for obj in self.objects.values()],
++            'objects': [detached(obj.provenance()) for obj in self.objects.values()],
+             'outer_shell': self.outer_shell.provenance() if self.outer_shell else None,
+-            'relationships': [rel.provenance() for rel in self.relationships],
++            'relationships': [detached(rel.provenance()) for rel in self.relationships],
+             'excluded_relationships': dict(sorted(self.exclusions.items())),
+         }
+ 
+@@ -464,6 +465,45 @@ class InputSnapshot:
+         return manifest_digest(self.manifest())
+ 
+ 
++class _Detached:
++    """Copies of manifest entries that share no object with the store records they were read from.
++
++    An entry's strings and small dicts come from its object's revision, and a few of them kept from each record pin
++    that record's allocator pages after the snapshot is released: PHerc0332's manifest, about 3 GiB of its own, held
++    9.6 GiB. A copy holds only itself, and each repeated string, and each metadata value by its digest
++    (``metadata_sha256``), only once. Values, types and order are unchanged.
++    """
++
++    def __init__(self):
++        self.strings, self.metadata = {}, {}
++
++    def __call__(self, value):
++        kind = type(value)
++        if kind is str:
++            copy = self.strings.get(value)
++            if copy is None:
++                copy = (value + '.')[:-1]   # a new string: value[:] and str(value) return value itself
++                self.strings[copy] = copy
++            return copy
++        if kind is float:
++            return value * 1.0
++        if kind is list or kind is tuple:
++            return kind(self(item) for item in value)
++        if kind is not dict:
++            return value
++        copy = {}
++        for key, item in value.items():
++            if key == 'metadata' and type(value.get('metadata_sha256')) is str:
++                digest = value['metadata_sha256']
++                if digest not in self.metadata:
++                    self.metadata[digest] = self(item)
++                item = self.metadata[digest]
++            else:
++                item = self(item)
++            copy[self(key)] = item
++        return copy
++
++
+ def attached_data(record):
+     """Whether an object is data attached to another (``meta.role``, e.g. fit
+     results) rather than a fit input. The store's PCL-surface detector refuses
+@@ -668,7 +708,7 @@ def check_position(store, position):
+ 
+ 
+ def _records_at_position(store, position):
+-    """{UUID: record (with its version)} of every object live at a position,
++    """{UUID: SelectionRecord} of every object live at a position,
+     retired ones included, from the store's numbered history. Needs the
+     publication time of the position's commit, so it reads the change feed
+     for that one commit (changes_since)."""
+@@ -687,12 +727,11 @@ def _records_at_position(store, position):
+             f'feed starts after it (feed start {status.get("feed_start")}); update the fit\'s '
+             'inputs to a current position'])
+     published = page['commits'][0]['published_at_us']
+-    refs = store.versions_at(published, include_retired=True)
+     records = {}
+-    for revision in store.objects_at_versions(refs):
++    for _, revision in _revisions(store, store.versions_at(published, include_retired=True)):
+         if revision is None or revision.get('deleted'):
+             continue
+-        records[revision['object_uuid']] = SelectedObject(revision)
++        records[revision['object_uuid']] = SelectionRecord.of(revision)
+     return records
+ 
+ 
+@@ -700,16 +739,47 @@ def _pinned_records(store, pins):
+     """{UUID: record} of the pinned objects at their versions (retired or
+     deleted ones left out), read exactly from the numbered history."""
+     records = {}
+-    for ref, revision in zip(pins.refs(), store.objects_at_versions(pins.refs())):
++    for ref, revision in _revisions(store, pins.refs()):
+         if revision is None:
+             raise ObjectStoreInputError([
+                 f'pinned object {ref["object"]} has no version {ref["version"]} in this store'])
+         if revision.get('deleted'):
+             continue
+-        records[revision['object_uuid']] = SelectedObject(revision)
++        records[revision['object_uuid']] = SelectionRecord.of(revision)
+     return records
+ 
+ 
++# Versions read per call by _revisions: one call over a whole store builds every revision at once.
++REVISIONS_PER_READ = 50_000
++
++
++def _revisions(store, refs):
++    """(ref, revision) of each ref, from store.objects_at_versions REVISIONS_PER_READ at a time."""
++    refs = list(refs)
++    for start in range(0, len(refs), REVISIONS_PER_READ):
++        chunk = refs[start:start + REVISIONS_PER_READ]
++        yield from zip(chunk, store.objects_at_versions(chunk))
++
++
++@dataclasses.dataclass(frozen=True, slots=True)
++class SelectionRecord:
++    """What resolving a selection reads of an object's record (resolve_selector, _shells_among). A selection at a
++    position holds one per object of the store, so the full revision (about 8 KB in memory, mostly provenance) is not
++    kept: on PHerc0332's 1.7M objects that was 15 GB."""
++    uuid: str
++    kind: str
++    retired: bool
++    tags: tuple
++    meta: dict
++    reference: dict
++
++    @classmethod
++    def of(cls, revision):
++        record = SelectedObject(revision)
++        return cls(record.uuid, record.kind, record.retired, tuple(record.tags),
++                   {'role': record.meta['role']} if 'role' in record.meta else {}, record.reference)
++
++
+ # How often a read of the store's current objects is repeated when a commit
+ # lands between its queries, before it reads the store's history instead.
+ CAPTURE_ATTEMPTS = 8
+@@ -1942,6 +2012,17 @@ def _track_crossing_provenance(csr, sha256):
+             'count': len(csr['partners']) // 2, 'sha256': sha256}
+ 
+ 
++def _step_lengths(coordinates, rows=1 << 24):
++    """|p[i] - p[i - 1]| in float64 for each point after the first (0 for the first), ``rows`` points at a time."""
++    steps = np.empty(len(coordinates), dtype=np.float64)
++    steps[:1] = 0.0
++    for start in range(1, len(coordinates), rows):
++        end = min(start + rows, len(coordinates))
++        deltas = np.subtract(coordinates[start:end], coordinates[start - 1:end - 1], dtype=np.float64)
++        steps[start:end] = np.linalg.norm(deltas, axis=1)
++    return steps
++
++
+ def materialize_tracks(store, snapshot, *, z_begin, z_end,
+                        cache_directory=None, workers=None):
+     """The snapshot's tracks and crossings (TrackInputs), or None without
+@@ -2038,21 +2119,24 @@ def materialize_tracks(store, snapshot, *, z_begin, z_end,
+     offsets = np.zeros(len(stored) + 1, dtype=np.int64)
+     np.cumsum(track_lengths, out=offsets[1:])
+     if stored:
++        # Whole-scroll arrays one or two at a time (N points: about 32N bytes at once, against 92N with every copy
++        # alive): each per-track list is freed once concatenated, and the step lengths are computed in row chunks.
+         coordinates = np.concatenate(stored)
++        del stored
+         starts = offsets[:-1]
+-        steps = np.empty(len(coordinates), dtype=np.float64)
+-        steps[0] = 0.0
+-        deltas = np.subtract(coordinates[1:], coordinates[:-1], dtype=np.float64)
+-        steps[1:] = np.linalg.norm(deltas, axis=1)
++        steps = _step_lengths(coordinates)
+         steps[starts] = 0.0
+         arclengths = np.add.reduceat(steps, starts)
++        del steps
+         chords = np.linalg.norm(
+             coordinates[offsets[1:] - 1].astype(np.float64)
+             - coordinates[starts].astype(np.float64), axis=1)
+-        tortuosities = np.full(len(stored), np.inf, dtype=np.float64)
++        del coordinates
++        tortuosities = np.full(len(chords), np.inf, dtype=np.float64)
+         np.divide(arclengths, chords, out=tortuosities, where=chords > 0)
+         arclengths = arclengths * np.asarray(scales, dtype=np.float64)
+         points = np.concatenate(fit)
++        del fit
+     else:
+         arclengths = tortuosities = np.empty(0, dtype=np.float64)
+         points = np.empty((0, 3), dtype=np.float32)
+@@ -3174,6 +3258,7 @@ def prepare_position(store, config, request, *, lasagna=None, minimum=None,
+     if minimum is not None and pins.position.commit_sequence > minimum.commit_sequence:
+         lines.append(f'{pins.position.describe()} includes commits after the requested '
+                      f'{minimum.describe()}')
++    selected = snapshot = None  # the head's read, done with: freed before the pinned read below reads every object again
+     return PreparedPosition(
+         pins=pins, head=head, minimum=minimum, attempts=attempt,
+         selected=resolve_pinned(store, request, pins, progress),
