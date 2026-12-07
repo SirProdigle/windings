@@ -38,6 +38,14 @@ recipe for 10,000 steps, run with two seeds. f025 is the share of line points th
 
 ![Change per truth line](docs/lines.png)
 
+The picture below shows the same thing in cross-section. The coloured dots are one of the organisers' hand-traced lines,
+which follows a single sheet round several turns of the scroll. Each dot is coloured by where the fit puts it: green on the
+traced sheet, red on a different one. The left panels are the fully automatic fit, the right panels the same fit with these
+constraints (seed 1). This is line 001010, the one that gains most (+8.7 points); the median line gains +4.4. The bottom row
+enlarges the boxed stretch, where the two fits differ most.
+
+![One traced sheet in cross-section, with and without the constraints](docs/section.jpg)
+
 ## How it works
 
 1. Every 64 slices, 48 rays go out from the scroll's centre line. Each ray crosses the fitter's patches one after another,
