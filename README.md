@@ -82,8 +82,7 @@ RAM.
 
 ## Weights
 
-Download from the [release](../../releases/latest). Both are under CC BY-NC 4.0, because b10 is fine-tuned from
-atlas-mini-h, which uses that licence, and c5's backbone was published with no licence of its own.
+Download from the [release](../../releases/latest). Both are under CC BY-NC 4.0.
 
 | File | What | Kept counts of one sheet or more that are right |
 |---|---|---|
