@@ -5,47 +5,52 @@ them together it needs to know how many sheets lie between patches. On its test 
 303 hand-traced fibres and 209 anchor collections.
 
 This package gets the same kind of information from the scan alone. A network counts the sheets between neighbouring
-patches along rays from the scroll's centre. The counts that are clear and consistent become point collections that the
-fitter reads as they are. The fitter itself is unchanged.
+patches along rays from the scroll's centre, and the clear, consistent counts are written as point collections. The fitter
+reads them with no change to its code.
 
 ![Rays through the patches of PHerc0332 at one height](docs/rays.png)
 
 ## Result
 
-PHerc0332, scored by the organisers' own frozen scorer on their 51 hand-traced lines. Each fit is their recipe for 10,000
-steps, run with two seeds. f025 is the share of line points that the fit puts on the right sheet (within a quarter turn).
-Held-out patches is the share of 597 patches, kept out of the fit, that it places on the right sheet.
+With no human input, the organisers' fitter puts about 46 % of the points on their hand-traced lines on the right sheet.
+Adding these constraints raises that to about 50 %. Their full hand annotation reaches 54 %, so the constraints close about
+half of that gap with no human work. On 597 patches that were kept out of the fit, the share placed on the right sheet goes
+from 61 % to 65-66 %.
+
+The fits are on PHerc0332, scored by the organisers' own frozen scorer on their 51 hand-traced lines. Each fit is their
+recipe for 10,000 steps, run with two seeds. f025 is the share of line points that the fit puts on the right sheet
+(within a quarter turn). Held-out patches is the share of those 597 patches placed on the right sheet.
 
 | Fit | Hand input | f025, seed 1 / 2 | Held-out patches |
 |---|---|---|---|
 | Fully automatic | none | 45.2 / 46.2 | 60.9 / 60.7 |
 | Fully automatic + these constraints | none | **49.4 / 49.9** | **65.1 / 66.0** |
-| Fully automatic + the same pipeline, counts from gap / 15 voxels | none | 48.4 / 48.2 | 62.8 / 65.3 |
+| Fully automatic + the same pipeline, sheets counted as gap / 15 voxels | none | 48.4 / 48.2 | 62.8 / 65.3 |
 | The organisers' recipe (WC21) | fibres, anchors | 54.0 / 54.1 | 69.6 / 69.6 |
 | WC21 + these constraints | fibres, anchors | 55.2 / 54.9 | 70.0 / 69.9 |
 
-- Without any hand input, the constraints win back close to half of what the hand annotation is worth: +4.2 and +3.7 f025.
-  The organisers' promotion gate promotes the change on both seeds (mean +3.96, 90 % interval +3.03 to +4.97). Held-out
-  patches gain 4.3 and 5.3 points, and held-out fibres are no worse.
-- About two thirds of that gain comes from the pipeline alone: the same rays and checks with counts from the gap between
-  patches (row 3). The network adds +1.35 on top (90 % interval +0.79 to +1.93).
-- On top of the full hand recipe the constraints add about one point (+1.2 and +0.8).
+- Without hand input, the constraints add 4.2 and 3.7 points of f025. The organisers' promotion gate accepts the change on
+  both seeds (mean +3.96, 90 % interval +3.03 to +4.97). The 22 hand-traced fibres the organisers hold out also come out
+  slightly better.
+- Row 3 runs the same pipeline but counts sheets as the gap between patches divided by 15 voxels. It gets about two thirds
+  of the gain, so the network's own share is +1.35 (90 % interval +0.79 to +1.93).
+- On top of the full hand annotation, the constraints add about one point (+1.2 and +0.8).
 
 ![Change per truth line](docs/lines.png)
 
 ## How it works
 
-1. **Rays.** Every 64 slices, 48 rays leave the scroll's centre line. Each ray crosses the fitter's patches one after
-   another. Each pair of neighbouring crossings is a segment.
-2. **Count.** The winding field, a 3-D network, reads a 128-voxel cube of scan around each segment. It gives every voxel a
-   number that goes up by one per sheet outward. The difference between the segment's ends is its count of sheets.
-3. **Keep the clear counts.** A count must be within a quarter of a whole number.
-4. **Check the loops.** One winding number per patch is fitted to all counts at once. A count that disagrees with the loops
-   through its two patches by more than half a sheet is dropped.
-5. **Write.** Each unbroken run of kept counts along a ray becomes short point collections (at most six points, each sharing
-   its end with the next). They go into a copy of the fitter's store under the tag `auto-windings`.
+1. Every 64 slices, 48 rays go out from the scroll's centre line. Each ray crosses the fitter's patches one after another,
+   and each pair of neighbouring crossings is a segment.
+2. The winding field, a 3-D network, reads a 128-voxel cube of scan around each segment. It gives every voxel a number that
+   goes up by one per sheet outward, so the difference between a segment's two ends is the number of sheets between them.
+3. A count is kept only if it is within a quarter of a whole number.
+4. One winding number per patch is fitted to all the kept counts at once. Any count that misses that fit by more than half
+   a sheet is dropped: following it round a loop of patches would not bring you back to the same sheet.
+5. Each unbroken run of kept counts along a ray is written as short point collections (at most six points, each sharing its
+   last point with the next). They go into a copy of the fitter's store under the tag `auto-windings`.
 
-Nothing reads the scroll's truth. The network never saw PHerc0332, the settings were fixed before any fit was scored, and
+No step uses PHerc0332's truth. The network never saw this scroll, the settings were fixed before any fit was scored, and
 the patches the scorer holds out are left out of the rays. [docs/method.md](docs/method.md) has the details and the limits.
 
 ## Use it
@@ -77,19 +82,20 @@ RAM.
 
 ## Weights
 
-Download from the [release](../../releases/latest). Both are CC BY-NC 4.0, like the scan data they were trained on.
+Download from the [release](../../releases/latest). Both are under CC BY-NC 4.0, because b10 is fine-tuned from
+atlas-mini-h, which uses that licence, and c5's backbone was published with no licence of its own.
 
 | File | What | Kept counts of one sheet or more that are right |
 |---|---|---|
 | `windingfield-c5.pt` (use this) | The organisers' DINOvol backbone with a decoder trained from scratch on PHerc0139 and PHerc. Paris. 4 | 1,521 of 1,901 (80.0 %) |
 | `windingfield-b10.pt` | atlas-mini-h fine-tuned on PHerc0139; the fits above used it (with `--reads 2`) | 1,911 of 2,422 (78.9 %) |
 
-Counts are checked where the organisers' winding anchors give the truth at both ends of a segment (36,974 segments). For
-comparison, counting the gap / 15 voxels gets 922 of 1,288 right (71.6 %). Neither network saw PHerc0332.
+The last column is scored on the 36,974 segments where the organisers' winding anchors give the true count. Counting the
+gap / 15 voxels instead gets 922 of 1,288 right (71.6 %). Neither network saw PHerc0332.
 
 ## Reproduce the results
 
-[docs/reproduce.md](docs/reproduce.md): setup, the ten fits, the gate, and what each costs.
+[docs/reproduce.md](docs/reproduce.md) covers setup, the ten fits, the gate, and the time and memory each needs.
 
 ## Licence
 

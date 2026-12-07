@@ -1,7 +1,7 @@
 # Reproduce the PHerc0332 results
 
-Ten fits: five settings, two seeds each, all at the organisers' stage Va (10,000 steps), scored by their frozen scorer and
-compared with their promotion gate.
+The results come from ten fits: five settings, each with two seeds, all at the organisers' stage Va (10,000 steps). Each
+is scored by the organisers' frozen scorer, and pairs of settings are compared with their promotion gate.
 
 ## 1. Setup
 
@@ -15,8 +15,9 @@ PY=$VILLA/spiral-fitting/.venv/bin/python
 
 ## 2. The constraints
 
-The table in the README used `windingfield-b10` with two reads. `windingfield-c5` (one read) is the clean default; its
-counts are as good, but no fit has been run with them yet.
+The results in the README used `windingfield-b10` with two reads, as below. `windingfield-c5` with one read is the
+default for new work: it never saw PHerc0332 and its training log is published. Its counts are as accurate as b10's, but
+no fit has been run with them yet.
 
 ```bash
 W=work/z1700
@@ -29,6 +30,7 @@ $PY -m windings collections $W --sense -1               # 123,773 collections, 5
 cp -r $W work/z1700_gap                                  # the control: the same rays, counts from the gap / 15 voxels
 $PY -m windings collections work/z1700_gap --sense -1 --pitch 15
 
+mkdir -p stores
 for s in ours gap; do cp --reflink=auto $DATA/wc21/m1121seam22_wc21.vcobj stores/$s.vcobj; done
 $PY -m windings store $W --into stores/ours.vcobj
 $PY -m windings store work/z1700_gap --into stores/gap.vcobj
@@ -41,8 +43,8 @@ collections) and go straight to `store`:
 mkdir -p work && tar -xzf PHerc0332-z1700-b10.tar.gz -C work
 ```
 
-`rays --anchors` only adds the truth that `collections` scores the counts against (its `collections.json`). Nothing else
-reads it.
+`rays --anchors` records the true counts so that `collections` can score its own (in `collections.json`). No other step
+uses them.
 
 ## 3. The fits
 
@@ -59,7 +61,8 @@ for s in 1 2; do
 done
 ```
 
-Each fit writes a line `TSCORE Va_s<seed> f025 ... f05 ... held_patches ...` to `runs/<name>/logs/arm.log`. Expected:
+Each fit writes a line `TSCORE Va_s<seed> f025 ... f05 ... held_patches ...` to `runs/<name>/logs/arm.log`. Our results,
+seed 1 / seed 2:
 
 | Run | f025 | f05 | held patches |
 |---|---|---|---|
@@ -83,16 +86,18 @@ bash fitter/gate.sh runs/wc21_ours runs/wc21        # +1.21 / +0.80, not promote
 
 ## Time, memory and cost
 
-| Step | Time | Memory |
+| Step | Time | Needs |
 |---|---|---|
-| rays | 6 min | CPU |
-| read | about 16 min a read on an RTX 4090, from a local copy of the scan; about 4 h over the internet | 5 GB GPU |
-| collections | 1 min | CPU |
-| store | STORE_TIME | CPU |
-| a fit on WC21's own objects | 1.5 to 3 h | 33 GB RAM, 12 GB GPU |
-| a fit with the constraints added | 2 to 7 h | more than 46 GB RAM, 12 GB GPU |
+| rays | 6 min | CPU only |
+| read | about 16 min a read on an RTX 4090 from a local copy of the scan; about 4 h over the internet | 5 GB of GPU memory |
+| collections | 1 min | CPU only |
+| store | 7 min | CPU only |
+| a fit on WC21's own objects | 1.5 to 3 h | 33 GB of RAM, 12 GB of GPU memory |
+| a fit with the constraints added | 2 to 7 h | more than 46 GB of RAM, 12 GB of GPU memory |
 
-The fitter is bound by the CPU: a faster GPU does not help, more RAM does. We ran the fits with constraints on rented A100
-SXM machines (117 GB of RAM) at about 7 hours and $15 each. `patches/` holds memory-only changes to the fitter (the evaluation
-quads kept on the host, the store snapshot released after setup, a leaner index and load, and a memory-mapped snapshot of
-the loaded inputs so a resumed fit skips the load); arm.sh applies them and they change no number.
+The fitter's speed depends on the CPU, so a faster GPU does not make it quicker. RAM is the limit: we ran the fits with
+constraints on rented A100 SXM machines for their 117 GB of RAM, about 7 hours and $15 each.
+
+`fitter/patches/` holds changes to the fitter that only reduce its memory use. They keep the evaluation quads in host
+memory, release the store snapshot after setup, slim down an index and the load, and keep a memory-mapped copy of the
+loaded inputs so that a resumed fit skips the load. arm.sh applies them, and the scores are the same with or without them.

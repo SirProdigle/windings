@@ -19,7 +19,7 @@ def loop_check(cross, pairs, steps, angles, sense, rounds=6):
     On a patch the winding at a crossing is u + sense * theta / 2 pi, with theta unwrapped about the patch's mean angle;
     u comes from least squares over every sure step, reweighted towards the median (L1). A step that the loops through its
     two patches contradict by more than half a winding is set to -1. Returns (steps, the fitted winding at every crossing).
-    That winding is right locally but drifts over long chains: a picture, not an absolute number."""
+    That winding is right locally but drifts over long chains, so it cannot serve as an absolute winding number."""
     from scipy.sparse import coo_matrix
     from scipy.sparse.linalg import lsqr
     pid = cross[:, 1].astype(np.int64)
