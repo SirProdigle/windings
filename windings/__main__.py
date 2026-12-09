@@ -7,6 +7,7 @@
 
 Every verb reads and writes the one work folder WORK."""
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -41,6 +42,9 @@ def parser():
     p.add_argument('--weights', required=True, help='the winding field (windingfield-c5.pt)')
     p.add_argument('--device', default='', help='cuda or cpu (default: cuda where there is one)')
     p.add_argument('--reads', type=int, default=1, choices=[1, 2], help='2: read each segment again in a shifted cube')
+    p.add_argument('--neighbours', action='store_true', help='a second count of each segment from the neighbouring cube that '
+                   'holds it deepest: no second pass (not with --reads 2)')
+    p.add_argument('--threads', type=int, default=16, help='threads fetching the scan ahead of the reader (16)')
     p.add_argument('--batch', type=int, default=1, help='cubes per forward pass (1; 4 is faster but moves counts by up to 0.02)')
 
     p = sub.add_parser('collections', help='sure, loop-checked counts as point collections')
@@ -82,17 +86,32 @@ def rays(a, work):
 def read(a, work):
     import torch
     from . import field
+    if a.neighbours and a.reads == 2:
+        raise SystemExit('--neighbours takes the second count from the one pass: leave --reads 2 out')
     seg = np.load(work / 'segments.npz')
     device = a.device or ('cuda' if torch.cuda.is_available() else 'cpu')
     model = field.load(a.weights, device)
     volume = field.open_volume(a.volume)
     t0 = time.time()
-    out = {'dh': field.read(model, volume, seg['a'], seg['b'], batch=a.batch)}
+    # a stopped read goes on from its saved counts, if they are of these weights and this scan
+    with open(a.weights, 'rb') as f:
+        tag = f'{a.volume} {hashlib.file_digest(f, "sha256").hexdigest()}'
+    kw = dict(batch=a.batch, threads=a.threads, tag=tag)
+    if a.neighbours:
+        dh, dh2 = field.read(model, volume, seg['a'], seg['b'], second=True, state=work / 'read_state.npz', **kw)
+        out = {'dh': dh, 'dh2': dh2}
+    else:
+        out = {'dh': field.read(model, volume, seg['a'], seg['b'], state=work / 'read_state.npz', **kw)}
     if a.reads == 2:
-        out['dh2'] = field.read(model, volume, seg['a'], seg['b'], shift=32, batch=a.batch)
+        out['dh2'] = field.read(model, volume, seg['a'], seg['b'], shift=32, state=work / 'read_state_2.npz', **kw)
     np.savez(work / 'dh.npz', **out)
-    return dict(volume=a.volume, weights=a.weights, device=device, reads=a.reads, segments=len(out['dh']),
-                answered=round(float(np.isfinite(out['dh']).mean()), 4), seconds=round(time.time() - t0))
+    for f in work.glob('read_state*.npz'):
+        f.unlink()
+    rep = dict(volume=a.volume, weights=a.weights, device=device, reads=a.reads, neighbours=a.neighbours, segments=len(out['dh']),
+               answered=round(float(np.isfinite(out['dh']).mean()), 4), seconds=round(time.time() - t0))
+    if 'dh2' in out:
+        rep['counted_twice'] = round(float(np.isfinite(out['dh2']).mean()), 4)
+    return rep
 
 
 def collections(a, work):
