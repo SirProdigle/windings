@@ -21,6 +21,16 @@ middle. If either end is within 4 voxels of the cube's faces, the segment is not
 network gives a value h for every voxel, and the count is h at the outer end minus h at the inner end, interpolated
 between voxels. With `--reads 2`, every segment is read a second time in a cube shifted by 32 voxels on each axis.
 
+The cubes lie 64 voxels apart and are 128 wide, so most segments also lie inside a neighbouring cube that is read
+anyway. With `--neighbours`, the second count is taken there, from the neighbour that holds the segment deepest, and no
+second pass is made. On PHerc0332 with windingfield-b10 that gives a second count for 99.7 % of the segments (a second
+pass: all but 0.03 %), and the kept counts are as often right as with two reads (table below). No fit has been run with
+these counts yet, so `--reads 2` stays what the results used.
+
+The scan is fetched a chunk at a time, each chunk once, by `--threads` 16 threads that run ahead of the network (up to
+2 GiB of chunks are held). The counts so far are saved every 500 cubes in the work folder, and a read that was stopped
+goes on from them when the same line is run again, provided the segments, the weights and the scan are the same.
+
 ### Keep (`windings/counts.py`, `sure_steps`)
 
 A count is kept when it is within 0.25 of a whole number and not negative. With two reads, the reads must also agree
@@ -50,6 +60,7 @@ anchors). `rays --anchors` records it and `collections` scores against it.
 | Counts from | Raw counts right | Kept counts right | Kept counts of 1+ sheets | Of those, right |
 |---|---|---|---|---|
 | windingfield-b10, two reads (used for the fits) | 90.4 % | 94.6 % of 32,623 | 2,422 | 1,911 (78.9 %) |
+| windingfield-b10, one read with `--neighbours` | 90.4 % | 94.65 % of 32,593 | 2,422 | 1,916 (79.1 %) |
 | windingfield-c5, one read | 90.5 % | 94.6 % of 32,611 | 1,901 | 1,521 (80.0 %) |
 | gap / 15 voxels | 88.4 % | 95.0 % of 26,896 | 1,288 | 922 (71.6 %) |
 
@@ -79,7 +90,8 @@ The training code is not part of this package.
 - Where two sheets touch, the network tends to count one too few. That error goes the same way every time, so the loop
   check cannot catch it, and it adds up along a chain. This is why collections are kept short.
 - Rays only cross patches that are already in the store, so the tool links existing surface and adds none.
-- With 548,000 extra points, a fit needs more than 46 GB of RAM while it loads (33 GB without them).
+- With 548,000 extra points, a fit needed more than 46 GB of RAM while it loads (33 GB without them). That was measured
+  with the memory patches of 1.0.0; the two added in 1.1 lower the load ([reproduce.md](reproduce.md), last section).
 - On top of the organisers' hand recipe, seven lines between slices 1,870 and 2,530 lose 0.3 to 6 points on both seeds.
   Near those lines our counts disagree with the hand fit's own counts less often than elsewhere (0.6 % against 1.6 %), so
   the loss seems to come from how the fit balances the extra constraints against its other terms.

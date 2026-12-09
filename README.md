@@ -81,12 +81,14 @@ python -m windings store $W --into mine.vcobj
 ```
 
 Then fit `mine.vcobj` with `auto-windings` added to the fitter's `object_store_pcl_tags`. Every step writes into `$W`
-and records its settings there.
+and records its settings there. A `read` or a `store` that was stopped goes on where it stopped when the same line is run
+again.
 
 On one RTX 4090 and a 16-core CPU, for PHerc0332 between slices 1,700 and 4,600 (85,151 patches, 538,983 segments): rays
-6 minutes, read 16 minutes from a local copy of the scan (34,178 cubes; about 4 hours over the internet), collections
-1 minute, store 7 minutes. The read fits in 5 GB of GPU memory. A fit with the constraints added needs more than 46 GB of
-RAM.
+6 minutes, read 16 minutes from a local copy of the scan (34,178 cubes), collections 1 minute, store 7 minutes. Over the
+internet the read took about 4 hours with 1.0.0; 1.1 reads a sample of 576 cubes in 67 seconds where 1.0.0 takes 313, so
+expect about a fifth of that. The read fits in 5 GB of GPU memory. A fit with the constraints added needs more than
+46 GB of RAM.
 
 ## Weights
 
@@ -103,6 +105,25 @@ gap / 15 voxels instead gets 922 of 1,288 right (71.6 %). Neither network saw PH
 ## Reproduce the results
 
 [docs/reproduce.md](docs/reproduce.md) covers setup, the ten fits, the gate, and the time and memory each needs.
+
+## Changes
+
+**1.1.0** (9 December 2026). The counts, the collections and the results above are those of 1.0.0.
+
+- `read` fetches each chunk of the scan once, with a few threads running ahead of the network (`--threads`). 1.0.0
+  fetched every cube on its own: for PHerc0332 that was 114,697 chunk requests for 6,756 different chunks, and 273,024
+  for 7,640 in the second pass of `--reads 2`. Over the internet, 576 cubes (the first 10,000 segments) took 67 seconds
+  against 313, one run after the other on the same RTX 4090. From a local copy of the scan the GPU sets the pace and
+  the time is about the same.
+- A `read` that was stopped goes on from the counts it had saved, and so does a `store`. Running `store` a second time
+  adds nothing; 1.0.0 stopped with "ingest refused".
+- `read --neighbours` takes a second count of each segment from a neighbouring cube of the same pass, instead of the
+  second pass of `--reads 2`. Against the anchors the kept counts are as often right
+  ([docs/method.md](docs/method.md)), but no fit has been run with them yet.
+- `fitter/`: two more memory patches. Loading a fit of the organisers' own objects now peaks at 25.6 GiB instead of 32.3,
+  and a fit with 424,124 added collections ran whole in 45.2 GB on a rented A40 with `ARM_EVAL_ON_HOST=0`
+  ([docs/reproduce.md](docs/reproduce.md), last section). `arm.sh` now builds the patched fitter files from the fitter's
+  commit on every run; 1.0.0's patch loop cannot apply seven patches twice.
 
 ## Licence
 

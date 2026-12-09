@@ -36,6 +36,8 @@ $PY -m windings store $W --into stores/ours.vcobj
 $PY -m windings store work/z1700_gap --into stores/gap.vcobj
 ```
 
+A `read` or a `store` that was stopped goes on where it stopped when the same line is run again.
+
 To skip the read, take the work folder the fits used from the release (`PHerc0332-z1700-b10.tar.gz`: rays, counts and
 collections) and go straight to `store`:
 
@@ -89,7 +91,7 @@ bash fitter/gate.sh runs/wc21_ours runs/wc21        # +1.21 / +0.80, not promote
 | Step | Time | Needs |
 |---|---|---|
 | rays | 6 min | CPU only |
-| read | about 16 min a read on an RTX 4090 from a local copy of the scan; about 4 h over the internet | 5 GB of GPU memory |
+| read | about 16 min a read on an RTX 4090 from a local copy of the scan; over the internet about 4 h with 1.0.0 and about a fifth of that with 1.1 (576 cubes: 67 s against 313 s) | 5 GB of GPU memory |
 | collections | 1 min | CPU only |
 | store | 7 min | CPU only |
 | a fit on WC21's own objects | 1.5 to 3 h | 33 GB of RAM, 12 GB of GPU memory |
@@ -98,6 +100,26 @@ bash fitter/gate.sh runs/wc21_ours runs/wc21        # +1.21 / +0.80, not promote
 The fitter's speed depends on the CPU, so a faster GPU does not make it quicker. RAM is the limit: we ran the fits with
 constraints on rented A100 SXM machines for their 117 GB of RAM, about 7 hours and $15 each.
 
-`fitter/patches/` holds changes to the fitter that only reduce its memory use. They keep the evaluation quads in host
-memory, release the store snapshot after setup, slim down an index and the load, and keep a memory-mapped copy of the
-loaded inputs so that a resumed fit skips the load. arm.sh applies them, and the scores are the same with or without them.
+`fitter/patches/` holds changes to the fitter that only reduce its memory use. Five came with 1.0.0: they keep the
+evaluation quads in host memory, release the store snapshot after setup, slim down an index and the load, and keep a
+memory-mapped copy of the loaded inputs so that a resumed fit skips the load. The scores are the same with or without
+them. 1.1 adds two: the track exclusion is indexed one slab of z at a time (2.5 GiB where one index took 7.2), and the
+store's records are kept packed while the fit reads them. With these two the fitter prints the same input digest and
+keeps the same tracks as without. arm.sh applies all seven.
+
+What the two change, measured on fits of 10,000 steps (the times above and the 33 and 46 GB in the table are from
+before them):
+
+| Fit | Measured | 1.0.0's five patches | all seven |
+|---|---|---|---|
+| WC21's own objects | highest RAM while loading | 32.3 GiB | 25.6 GiB |
+| 424,124 collections added (3.4 times those above) | highest RAM while loading | 49.7 GB | 36.5 GB |
+| the same | RAM while training | 42.0 GB | 29.8 GB |
+| the same | highest RAM of the whole run | 65.8 GB | 45.2 GB with `ARM_EVAL_ON_HOST=0` |
+
+Once collections are added, the highest point of a run is the evaluation that ends every fit and held-out pass. arm.sh
+keeps its quads in host memory, which suits a 12 GB GPU and costs 15 to 24 GB of RAM for a minute. `ARM_EVAL_ON_HOST=0`
+puts them on the GPU first, as the fitter does unpatched: with the 424,124 collections that took 24 GB of GPU memory for
+ten seconds and 10 GB of RAM. That fit then ran whole on a rented A40 (48 GB of GPU memory, 46.6 GiB of RAM) in 5.8
+hours for $3.40, with 1.4 GB of RAM to spare: take a machine with more if you can. The fits of the results above have
+not been run again with the seven patches.
