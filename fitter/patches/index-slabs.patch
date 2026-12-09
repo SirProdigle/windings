@@ -1,0 +1,103 @@
+--- a/spiral-fitting/fit_spiral.py
++++ b/spiral-fitting/fit_spiral.py
+@@ -84,6 +84,7 @@
+ )
+ from tracks import (
+     PackedTrackCollection,
++    SlabbedAnchors,
+     configure_prepared_track_sampling,
+     filter_tracks_inside_umbilicus_radius,
+     filter_tracks_to_outer_shell,
+@@ -1621,15 +1622,15 @@
+         # cKDTree, so it is built directly on the CPU.
+         trusted_geometry_tree = None
+         if using_tracks:
+-            # In float64, as cKDTree keeps its points, and handed over uncopied: the float32 cloud is gone before the
+-            # tree is built (2.7 GB less at this peak for PHerc0332's 226M points; the tree's data are the same).
++            # Indexed a slab of z at a time when the tracks are prepared (tracks.SlabbedAnchors): the float32 cloud is
++            # all that is held, where one cKDTree held its float64 copy and index (7.2 GiB for PHerc0332's 226M points).
+             verified_patches_and_pcls_np = self._trusted_geometry_cloud(
+-                verified_patches_list, unattached_pcl_strips).numpy().astype(np.float64)
++                verified_patches_list, unattached_pcl_strips).numpy()
+             if verified_patches_and_pcls_np.shape[0] > 0:
+                 progress.begin(
+                     'loading', 'Building trusted-geometry index',
+                     detail=f'{len(verified_patches_and_pcls_np):,} points')
+-                trusted_geometry_tree = cKDTree(verified_patches_and_pcls_np, copy_data=False)
++                trusted_geometry_tree = SlabbedAnchors(verified_patches_and_pcls_np)
+         return {
+             'verified_patches_list': verified_patches_list,
+             'patch_sampling_probabilities': patch_sampling_probabilities,
+--- a/spiral-fitting/tracks.py
++++ b/spiral-fitting/tracks.py
+@@ -1991,6 +1991,61 @@
+     return cKDTree(np.ascontiguousarray(anchor_np, dtype=np.float32))
+ 
+ 
++class SlabbedAnchors:
++    """The anchor cloud of the track exclusion, indexed one slab of z at a time.
++
++    One cKDTree over every anchor (PHerc0332: 226 million) holds their float64 copy and its index, 7.2 GiB at the
++    highest point of a fit's load, to answer one question for each track point: is an anchor within the exclusion
++    radius? An anchor that near is within the radius in z as well, so the track points of each z range are asked of a
++    tree over the anchors of that range widened by the radius (and one voxel for rounding), which is built, queried
++    and dropped. The distances come from the same float64 coordinates by the same query, so the mask is the same,
++    with at most about ``slab_points`` anchors indexed at a time beside the float32 cloud."""
++
++    def __init__(self, anchors_zyx, slab_points=8_000_000):
++        self.anchors = np.ascontiguousarray(anchors_zyx, dtype=np.float32)
++        self.slab_points = int(slab_points)
++
++    def __len__(self):
++        return self.anchors.shape[0]
++
++    def far_mask(self, track_np, threshold, workers=1, chunk_size=4_000_000, reporter=None, bar=None):
++        """``np.isinf(cKDTree(anchors).query(track_np, k=1, distance_upper_bound=threshold)[0])``."""
++        z = self.anchors[:, 0]
++        slabs = max(1, -(-len(z) // self.slab_points))
++        # z values with about equal anchor counts between them, from a sample: any edges give the same mask
++        edges = np.unique(np.quantile(z[::max(1, len(z) // 1_000_000)].astype(np.float64),
++                                      np.linspace(0, 1, slabs + 1)[1:-1])) if slabs > 1 else np.empty(0)
++        slab_of = np.empty(track_np.shape[0], dtype=np.int32)
++        for begin in range(0, track_np.shape[0], chunk_size):
++            # edges[s - 1] <= z < edges[s]; a NaN goes to the last slab and is queried there like any point
++            slab_of[begin:begin + chunk_size] = np.minimum(
++                np.searchsorted(edges, track_np[begin:begin + chunk_size, 0], side='right'), len(edges))
++        keep = np.empty(track_np.shape[0], dtype=bool)
++        done = 0
++        for slab in range(len(edges) + 1):
++            rows = np.flatnonzero(slab_of == slab)
++            if not len(rows):
++                continue
++            near = np.ones(len(z), dtype=bool)
++            if slab > 0:
++                near &= z >= edges[slab - 1] - threshold - 1.0
++            if slab < len(edges):
++                near &= z < edges[slab] + threshold + 1.0
++            tree = cKDTree(self.anchors[near].astype(np.float64), copy_data=False)
++            del near
++            for begin in range(0, len(rows), chunk_size):
++                part = rows[begin:begin + chunk_size]
++                dist, _ = tree.query(track_np[part], k=1, distance_upper_bound=float(threshold), workers=workers)
++                keep[part] = np.isinf(dist)
++                done += len(part)
++                if bar is not None:
++                    bar.update(len(part))
++                if reporter is not None:
++                    reporter.update(done)
++            del tree
++        return keep
++
++
+ def _track_points_far_from_anchors_mask(track_zyx, anchor_tree, threshold,
+                                         progress=None):
+     if isinstance(track_zyx, torch.Tensor):
+@@ -2019,6 +2074,8 @@
+         unit='point', unit_scale=True, disable=progress is not None,
+     )
+     try:
++        if isinstance(anchor_tree, SlabbedAnchors):
++            return anchor_tree.far_mask(track_np, float(threshold), torch.get_num_threads(), chunk_size, reporter, bar)
+         for begin in range(0, track_np.shape[0], chunk_size):
+             end = min(begin + chunk_size, track_np.shape[0])
+             dist, _ = anchor_tree.query(

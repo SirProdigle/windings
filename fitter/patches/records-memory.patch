@@ -1,0 +1,378 @@
+--- a/spiral-fitting/object_store_inputs.py
++++ b/spiral-fitting/object_store_inputs.py
+@@ -38,14 +38,18 @@
+ import hashlib
+ import json
+ import os
++import pickle
+ import sys
+ import time
++import zlib
+ from collections import Counter
+ 
+ import numpy as np
+ from vc_object_store.selected import SelectedObject, SelectedRecord
+ 
+ KINDS = ('surface', 'point_collection', 'fiber', 'track')
++# Tracks a call of the store's selected_inputs when read_snapshot reads them in parts.
++TRACK_READ_PART = 50000
+ # The tag of the scroll's outer shell: a surface the fit reads on its own
+ # (InputSnapshot.outer_shell, FitInputs.outer_shell), never as a patch.
+ OUTER_SHELL_TAG = 'spiral-outer-shell'
+@@ -340,13 +344,84 @@
+     return read
+ 
+ 
+-@dataclasses.dataclass
+-class StoredObject(SelectedObject):
+-    frame: ObjectFrame = None
+-    # A track's dataset as its owning store resolves it (selected_inputs'
+-    # track_datasets): what its crossings are grouped by. Not an input of
+-    # its own: the track's reference and dataset_ref determine it.
+-    dataset: str = None
++class _Packer:
++    """Records a fit only reads, kept packed: pickled, then deflated against a preset dictionary (the first record packed
++    under the same key), so the field names and the values the records share cost nothing in each of them.
++
++    PHerc0332's snapshot holds 1.75 million object revisions of about 6.5 KiB each as the store returns them (nested
++    dicts: approvals, hosts, times, metadata), and a fit with added point collections one more for each collection and
++    about 7.4 KiB for each of its links; packed, a revision is 220 to 340 bytes. What is unpacked equals what was packed
++    (values, types and order), so nothing read from a record changes."""
++
++    def __init__(self):
++        self.primed = {}    # key -> (a compressor with the key's dictionary loaded, the dictionary)
++        self.shared = {}    # strings and frames many records carry, held once
++
++    def pack(self, key, value):
++        raw = pickle.dumps(value, 4)
++        primed = self.primed.get(key)
++        if primed is None:
++            dictionary = raw[-32768:]
++            primed = self.primed[key] = (zlib.compressobj(1, zlib.DEFLATED, -15, zdict=dictionary), dictionary)
++        compressor = primed[0].copy()
++        return compressor.compress(raw) + compressor.flush(), primed[1]
++
++    @staticmethod
++    def own(value):
++        """A copy of a string, which keeps none of the record it came from alive (see _Detached)."""
++        return (value + '.')[:-1] if type(value) is str else value
++
++    def once(self, value):
++        """The equal value seen first (a copy of it, for a string)."""
++        held = self.shared.get(value)
++        if held is None and value is not None:
++            held = self.shared[held] = self.own(value)
++        return held
++
++
++_unpacked = (None, None)    # the packed bytes read last and their record: one object's fields are read together
++
++
++def _unpack(packed, dictionary):
++    global _unpacked
++    last = _unpacked
++    if last[0] is not packed:
++        last = _unpacked = (packed, pickle.loads(zlib.decompressobj(-15, zdict=dictionary).decompress(packed)))
++    return last[1]
++
++
++class StoredObject(SelectedRecord):
++    """A selected object at the revision read, its frame and (a track) its dataset: SelectedObject's fields and
++    properties, with the revision kept packed (_Packer) and the fields every pass reads kept beside it."""
++    __slots__ = ('uuid', 'kind', 'version', 'geometry_revision', 'frame', 'dataset', '_packed', '_dictionary')
++
++    def __init__(self, revision, frame=None, dataset=None, packer=None):
++        # A track's dataset as its owning store resolves it (selected_inputs'
++        # track_datasets): what its crossings are grouped by. Not an input of
++        # its own: the track's reference and dataset_ref determine it.
++        packer = packer or _Packer()
++        record = revision['record']
++        self.uuid = packer.own(record['uuid'])
++        self.kind = packer.once(record['kind'])
++        self.version = record['version']
++        self.geometry_revision = packer.own(revision['geometry_revision'])
++        self.frame, self.dataset = packer.once(frame), packer.once(dataset)
++        self._packed, self._dictionary = packer.pack(self.kind, revision)
++
++    @property
++    def revision(self):
++        return _unpack(self._packed, self._dictionary)
++
++    @property
++    def record(self):
++        return self.revision['record']
++
++    def __eq__(self, other):
++        if other.__class__ is not self.__class__:
++            return NotImplemented
++        return (self.revision, self.frame, self.dataset) == (other.revision, other.frame, other.dataset)
++
++    __hash__ = None
+ 
+     @property
+     def metadata_sha256(self):
+@@ -364,26 +439,38 @@
+                 'scale_factor': self.frame.scale_factor}
+ 
+ 
+-@dataclasses.dataclass
+ class StoredRelationship:
+     """A consumed relationship with endpoints ordered by kind (KINDS order;
+-    UUID order between objects of one kind), not by stored order."""
+-    reference: dict
+-    kind: str
+-    family: str
+-    approval_state: str
+-    a: str
+-    b: str
+-    a_anchor: dict
+-    b_anchor: dict
+-    meta: dict
+-    a_geometry_revision: str = None
+-    b_geometry_revision: str = None
+-    stored_order: tuple = None  # (a, b) as the record stores them
++    UUID order between objects of one kind), not by stored order. Its
++    reference, anchors and metadata are kept packed (_Packer)."""
++    __slots__ = ('uuid', 'kind', 'family', 'approval_state', 'a', 'b', 'a_geometry_revision', 'b_geometry_revision',
++                 'stored_order', '_packed', '_dictionary')
++
++    def __init__(self, reference, kind, family, approval_state, a, b, a_anchor, b_anchor, meta,
++                 a_geometry_revision=None, b_geometry_revision=None, stored_order=None, packer=None):
++        packer = packer or _Packer()
++        self.uuid = packer.own(reference['relationship'])
++        self.kind, self.family, self.approval_state = kind, family, approval_state
++        self.a, self.b = a, b
++        self.a_geometry_revision, self.b_geometry_revision = a_geometry_revision, b_geometry_revision
++        self.stored_order = stored_order  # (a, b) as the record stores them
++        self._packed, self._dictionary = packer.pack(('relationship', family), (reference, a_anchor, b_anchor, meta))
+ 
+     @property
+-    def uuid(self):
+-        return self.reference['relationship']
++    def reference(self):
++        return _unpack(self._packed, self._dictionary)[0]
++
++    @property
++    def a_anchor(self):
++        return _unpack(self._packed, self._dictionary)[1]
++
++    @property
++    def b_anchor(self):
++        return _unpack(self._packed, self._dictionary)[2]
++
++    @property
++    def meta(self):
++        return _unpack(self._packed, self._dictionary)[3]
+ 
+     @property
+     def version(self):
+@@ -604,14 +691,26 @@
+     """
+     declared = {}
+     for record in records:
+-        volume = declared_coordinates(record['meta'])['volume_uuid']
+-        if volume is not None:
+-            declared.setdefault(volume, []).append(record['uuid'])
++        _declare_volume(declared, record)
++    return _fit_volume(declared, configured)
++
++
++def _declare_volume(declared, record):
++    """Count ``record`` under the volume it declares: {volume: [objects, the first one's UUID]}."""
++    volume = declared_coordinates(record['meta'])['volume_uuid']
++    if volume is not None:
++        if volume in declared:
++            declared[volume][0] += 1
++        else:
++            declared[volume] = [1, _Packer.own(record['uuid'])]
++
++
++def _fit_volume(declared, configured):
+     if len(declared) > 1:
+         raise ObjectStoreInputError([
+             'selected objects declare different volumes: ' + '; '.join(
+-                f'{volume} ({len(uuids)} object(s), e.g. {uuids[0]})'
+-                for volume, uuids in sorted(declared.items()))])
++                f'{volume} ({count} object(s), e.g. {first})'
++                for volume, (count, first) in sorted(declared.items()))])
+     if configured is not None:
+         if declared and configured not in declared:
+             raise ObjectStoreInputError([
+@@ -658,18 +757,30 @@
+     kinds = {uuid: obj.kind for uuid, obj in objects.items()}
+     selected, exclusions = fitting_relationship_inputs(view_relationships, kinds, approved_links_only)
+     consumed = []
++    packer = _Packer()
++
++    def endpoint(uuid):
++        """An endpoint's UUID as its selected object holds it: one string for the object and all its relationships."""
++        obj = objects.get(uuid)
++        return packer.once(uuid) if obj is None else obj.uuid
++
++    def geometry(uuid, revision):
++        obj = objects.get(uuid)
++        return obj.geometry_revision if obj is not None and obj.geometry_revision == revision else packer.once(revision)
++
+     for selection in selected:
+         entry = view_relationships[selection['index']]
+         record = entry['record']
+         a, b = ('b', 'a') if selection['reversed'] else ('a', 'b')
++        ends = {end: endpoint(record[end]) for end in ('a', 'b')}
+         consumed.append(StoredRelationship(
+-            reference=relationship_reference(entry), kind=record['kind'],
+-            family=selection['family'], approval_state=record['approval_state'],
+-            a=record[a], b=record[b], a_anchor=record[f'{a}_anchor'],
++            reference=relationship_reference(entry), kind=packer.once(record['kind']),
++            family=packer.once(selection['family']), approval_state=packer.once(record['approval_state']),
++            a=ends[a], b=ends[b], a_anchor=record[f'{a}_anchor'],
+             b_anchor=record[f'{b}_anchor'], meta=record['meta'] or {},
+-            a_geometry_revision=entry.get(f'{a}_geometry_revision'),
+-            b_geometry_revision=entry.get(f'{b}_geometry_revision'),
+-            stored_order=(record['a'], record['b'])))
++            a_geometry_revision=geometry(record[a], entry.get(f'{a}_geometry_revision')),
++            b_geometry_revision=geometry(record[b], entry.get(f'{b}_geometry_revision')),
++            stored_order=(ends['a'], ends['b']), packer=packer))
+     consumed.sort(key=lambda rel: (rel.family, rel.a, rel.b, rel.uuid))
+     return consumed, Counter(exclusions)
+ 
+@@ -901,26 +1012,88 @@
+     pins = selected.pins()
+     tracks = frozenset(selected['track'])
+     refs = pins.refs()
++    # The store returns every record of a call at once, about 8 KiB an object. The tracks, most of a large selection
++    # (PHerc0332: 1.37 of 1.75 million objects), are therefore read after the rest, a part at a time, each part packed
++    # before the next is read. Of the tracks no relationship is enumerated (``relationship_refs``): the objects, their
++    # order, the relationships and each track's dataset are those of the one call over everything. Should a stored
++    # relationship of another object end on a track, that one call is made instead.
++    in_parts = False
+     if tracks:
+         captured = store.selected_inputs(
+-            refs, position.provenance(),
+-            relationship_refs=[ref for ref in refs if ref['object'] not in tracks])
++            [ref for ref in refs if ref['object'] not in tracks], position.provenance())
++        in_parts = not any(entry['record']['a'] in tracks or entry['record']['b'] in tracks
++                           for entry in captured['relationships'])
++        if not in_parts:
++            captured = None
++            captured = store.selected_inputs(
++                refs, position.provenance(),
++                relationship_refs=[ref for ref in refs if ref['object'] not in tracks])
+     else:
+         captured = store.selected_inputs(refs, position.provenance())
+     revisions = {revision['object_uuid']: revision for revision in captured['objects']}
+     relationships_read = captured['relationships']
+     track_datasets = captured.get('track_datasets') or {}
++    del captured
++    shell_revision = None if shell is None else revisions[shell]
++
++    def track_revisions():
++        """``(UUID, revision, {UUID: dataset})`` of each selected track, in selection order."""
++        uuids = list(selected['track'])
++        if not in_parts:
++            for uuid in uuids:
++                yield uuid, revisions[uuid], track_datasets
++            return
++        reference = {ref['object']: ref for ref in refs if ref['object'] in tracks}
++        revisions.clear()   # the other objects are stored, or wait in ``usable``
++        for begin in range(0, len(uuids), TRACK_READ_PART):
++            part = store.selected_inputs(
++                [reference[uuid] for uuid in uuids[begin:begin + TRACK_READ_PART]], position.provenance(),
++                relationship_refs=[])
++            read = {revision['object_uuid']: revision for revision in part['objects']}
++            datasets = part.get('track_datasets') or {}
++            del part
++            for uuid in uuids[begin:begin + TRACK_READ_PART]:
++                yield uuid, read.pop(uuid), datasets
+ 
+-    notes, problems = [], []
++    notes, problems, frame_problems = [], [], []
++    declared = {}
++    # The volume the frames are in: known once every object is read (infer_fit_volume), and, unless that raises, the
++    # configured one or the one the first object declares. Objects met before it is known wait in ``usable``.
++    volume = [request.fit_volume_uuid]
+     usable = []
++    packer = _Packer()
++    objects = {}
++
++    def stored(revision, datasets):
++        record = revision['record']
++        try:
++            frame = object_frame(record['meta'], volume[0], request.fit_scale)
++        except ValueError as error:
++            frame_problems.append(f'{record["kind"]} {record["uuid"]} '
++                                  f'({record["name"]!r}): {error}')
++            return None
++        return StoredObject(revision, frame, datasets.get(record['uuid']), packer)
++
++    def keep(waiting):
++        for revision, datasets in waiting:
++            if (obj := stored(revision, datasets)) is not None:
++                objects[obj.uuid] = obj
++        waiting.clear()
++
+     for kind in KINDS:
+         without_geometry = []
+-        for uuid in selected[kind]:
+-            revision = revisions[uuid]
++        read = track_revisions() if kind == 'track' else (
++            (uuid, revisions[uuid], track_datasets) for uuid in selected[kind])
++        for uuid, revision, datasets in read:
+             if revision['geometry_revision'] is None:
+                 without_geometry.append(uuid)
+-            else:
+-                usable.append(revision)
++                continue
++            _declare_volume(declared, revision['record'])
++            usable.append((revision, datasets))
++            if volume[0] is None:
++                volume[0] = next(iter(declared), None)
++            if volume[0] is not None and (kind == 'track' or len(usable) >= TRACK_READ_PART):
++                keep(usable)
+         if not without_geometry:
+             continue
+         if request.selector(kind).is_default:
+@@ -929,34 +1102,21 @@
+         else:
+             problems.extend(f'selected {kind} {uuid} has no geometry'
+                             for uuid in without_geometry)
+-    shell_revision = None if shell is None else revisions[shell]
+     if shell_revision is not None and shell_revision['geometry_revision'] is None:
+         problems.append(f'the outer shell {shell} has no geometry')
+     if problems:
+         raise ObjectStoreInputError(problems)
+ 
+-    volume_uuid, volume_source = infer_fit_volume(
+-        [revision['record'] for revision in usable]
+-        + ([shell_revision['record']] if shell_revision is not None else []),
+-        request.fit_volume_uuid)
+-
+-    def stored(revision):
+-        record = revision['record']
+-        try:
+-            frame = object_frame(record['meta'], volume_uuid, request.fit_scale)
+-        except ValueError as error:
+-            problems.append(f'{record["kind"]} {record["uuid"]} '
+-                            f'({record["name"]!r}): {error}')
+-            return None
+-        return StoredObject(revision, frame, track_datasets.get(record['uuid']))
+-
+-    objects = {}
+-    for revision in usable:
+-        if (obj := stored(revision)) is not None:
+-            objects[obj.uuid] = obj
+-    shell_object = None if shell_revision is None else stored(shell_revision)
+-    if problems:
+-        raise ObjectStoreInputError(problems)
++    if shell_revision is not None:
++        _declare_volume(declared, shell_revision['record'])
++    volume_uuid, volume_source = _fit_volume(declared, request.fit_volume_uuid)
++    assert volume[0] in (None, volume_uuid)
++    volume[0] = volume_uuid
++    keep(usable)
++    shell_object = None if shell_revision is None else stored(shell_revision, track_datasets)
++    del revisions
++    if frame_problems:
++        raise ObjectStoreInputError(frame_problems)
+ 
+     relationships, exclusions = filter_relationships(
+         relationships_read, objects, request.approved_links_only)

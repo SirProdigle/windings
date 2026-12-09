@@ -17,10 +17,15 @@
 #
 # Environment: DATA, the dataset folder (.../spiral_datasets/PHerc0332/20251211183505); VILLA, the villa checkout at
 # 0bddf2757 with its env in spiral-fitting/.venv; LASAGNA, the Lasagna L2 prediction folder (setup.sh makes all three).
-# Memory: about 33 GB of RAM on WC21's own objects, more than 46 GB with the automatic collections added; a 12 GB GPU.
-# patches/ holds memory-only changes to the fitter (the numbers are unchanged), applied to VILLA on the first run.
+# Memory: up to 33 GB of RAM on WC21's own objects, more than 46 GB with the automatic collections added; a 12 GB GPU.
+# patches/ holds memory-only changes to the fitter (the numbers are unchanged). Every run sets the fitter files they touch
+# to the fitter's commit with the patches applied, so keep changes of your own out of VILLA.
+# ARM_EVAL_ON_HOST=0: the evaluation that ends every fit and held-out pass puts its quads on the GPU first, as the fitter
+# does unpatched (it falls back to the host when the GPU is short). On the host (the default) they take 15 to 24 GB of
+# RAM for a minute, a run's highest point once collections are added; on the GPU, with 424,124 collections added, 24 GB
+# of its memory for ten seconds and 10 GB of RAM.
 set -euo pipefail
-case ${1:-} in -h|--help|'') sed -n '2,24p' "$0"; exit 0;; esac
+case ${1:-} in -h|--help|'') sed -n '2,26p' "$0"; exit 0;; esac
 main() {   # one function, read whole before it runs: editing this file cannot change a running arm
 OUT=$(realpath -m "$1"); shift; SET='' STORE_IN='' CACHE='' STAGE=Va SEED=1
 while [ $# -gt 0 ]; do case $1 in
@@ -75,7 +80,8 @@ latest() { ls -td "$ND"/out/*_"$1" 2>/dev/null | head -1 || true; }
 
 fit() {  # $1 tag, $2 settings file, $3 checkpoint to start from (or empty)
   local -a E=(FIT_SPIRAL_CONFIG_OVERRIDES="$(tr -d '\n' < "$2")" FIT_SPIRAL_OUT_DIR="$ND/out" FIT_SPIRAL_RUN_TAG="$1"
-              WANDB_MODE=disabled PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True FIT_SPIRAL_EVAL_QUADS_ON_HOST=1
+              WANDB_MODE=disabled PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+              FIT_SPIRAL_EVAL_QUADS_ON_HOST="${ARM_EVAL_ON_HOST:-1}"
               FIT_SPIRAL_HOST_SNAPSHOT="$OUT/host_snapshots")
   [ -n "${3:-}" ] && E+=(FIT_SPIRAL_RESUME_PATH="$3")
   # shellcheck disable=SC2054  # the commas belong to MALLOC_CONF
@@ -109,9 +115,22 @@ held() {  # $1 WC21 stage, $2 tag: the finished stage reloaded with the held-out
   cp "$R/scores_trim.json" "$OUT/scores_$2.json"
 }
 
-for p in "$HERE"/patches/*.patch; do
-  git -C "$VILLA" apply --reverse --check "$p" 2>/dev/null || git -C "$VILLA" apply "$p" || die "patch $(basename "$p") does not apply"
+# The patched fitter files are made beside the tree, from the fitter's own commit and the patches in order, and put in
+# place where the tree differs: the same files whatever was applied before. (Asking the tree patch by patch, as 1.0.0 did,
+# fails once a later patch has changed the same lines.)
+made=$(mktemp -d); files=$(for p in "$HERE"/patches/*.patch; do git apply --numstat "$p" | cut -f3; done | sort -u)
+for f in $files; do     # a file a patch adds is not in the commit
+  mkdir -p "$made/$(dirname "$f")"; git -C "$VILLA" show "HEAD:$f" > "$made/$f" 2>/dev/null || rm -f "$made/$f"
 done
+( cd "$made" && for p in "$HERE"/patches/*.patch; do
+    git apply "$p" || { echo "arm.sh: patch $(basename "$p") does not apply" >&2; exit 1; }; done ) \
+  || die "the patches do not apply to the fitter at $(git -C "$VILLA" rev-parse --short HEAD) (they are made for 0bddf2757)"
+changed=
+for f in $files; do
+  cmp -s "$made/$f" "$VILLA/$f" || { cp "$made/$f" "$VILLA/$f.arm-new" && mv "$VILLA/$f.arm-new" "$VILLA/$f"; changed+="$(basename "$f") "; }
+done
+rm -rf "$made"
+[ -z "$changed" ] || say "fitter files set to the patched state: $changed"
 A=Va_WC21_s${SEED}_10k; B=Vb_WC21_s${SEED}_25k
 say "start: stage $STAGE seed $SEED; set $SET; store ${STORE_IN:-WC21}; fitter $(git -C "$VILLA" rev-parse --short HEAD)"
 stage "$A" "Va_s$SEED"; held "$A" "Va_s$SEED"
